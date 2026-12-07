@@ -23,6 +23,11 @@
     <string name="offline">Offline</string>
     <string name="not_available">Not available on this TV</string>
     <string name="cant_open">Can\'t open %1$s</string>
+    <!-- pin_locked_apps: the PIN screen over a locked app. -->
+    <string name="pin_lock_title">Enter the PIN to open %1$s</string>
+    <string name="pin_lock_wrong">Wrong PIN</string>
+    <string name="pin_lock_wait">Too many tries. Try again in %1$d s</string>
+    <string name="pin_lock_delete">Delete</string>
     <string name="date_format">EEEE  d MMMM</string>
     <!-- Date next to the clock on Home; a locale can split it over two lines with \n. -->
     <string name="date_format_home" translatable="false">@string/date_format</string>

@@ -92,6 +92,14 @@ public class HomeKeyService extends AccessibilityService {
     private boolean steppingOut;
     /** The bound helper, so the opt-in broadcast can arm it without waiting for a new connection. */
     private static HomeKeyService running;
+    /** pin_locked_apps with a valid app_lock_pin; empty when off. */
+    private final Set<String> pinLocked = new HashSet<>();
+    /** The locked app the right PIN let through, until another app comes to the front or the screen turns off. */
+    private String pinPassed = "";
+    /** The package of the last activity in front, for the PIN check after the screen turns back on. */
+    private String lastActivityPackage = "";
+    /** pin_locked_apps: screen off locks again, screen on asks for the PIN over a locked app; null when off. */
+    private BroadcastReceiver pinScreenReceiver;
 
     @Override
     protected void onServiceConnected() {
@@ -141,6 +149,7 @@ public class HomeKeyService extends AccessibilityService {
         RemoteKeys.release(this);
         stopWaitingForUnlock();
         if (screenOnReceiver != null) unregisterReceiver(screenOnReceiver);
+        if (pinScreenReceiver != null) unregisterReceiver(pinScreenReceiver);
         if (standbyExit != null) {
             try {
                 unregisterReceiver(standbyExit);
@@ -221,9 +230,10 @@ public class HomeKeyService extends AccessibilityService {
             screenOnReceiver = null;
             powerOnUntil = 0;
         }
+        loadPinLock();
         // home_key_service.xml subscribes to no events, so the redirects ask for window changes only when one is on.
         AccessibilityServiceInfo info = getServiceInfo();
-        if (info != null && (!stockHome.isEmpty() || !powerOnLiveTv.isEmpty() || watchFront)) {
+        if (info != null && (!stockHome.isEmpty() || !powerOnLiveTv.isEmpty() || watchFront || !pinLocked.isEmpty())) {
             info.eventTypes |= AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
             setServiceInfo(info);
         }
@@ -300,18 +310,87 @@ public class HomeKeyService extends AccessibilityService {
         return super.onUnbind(intent);
     }
 
+    /** pin_locked_apps and app_lock_pin from config.xml: on only with at least one app and a 4 to 8 digit PIN. */
+    private void loadPinLock() {
+        pinLocked.clear();
+        pinPassed = "";
+        String pin = getString(R.string.app_lock_pin).trim();
+        if (validPin(pin)) {
+            for (String pkg : getResources().getStringArray(R.array.pin_locked_apps)) {
+                if (!pkg.trim().isEmpty()) pinLocked.add(pkg.trim());
+            }
+        }
+        if (pinLocked.isEmpty()) {
+            if (pinScreenReceiver != null) {
+                unregisterReceiver(pinScreenReceiver);
+                pinScreenReceiver = null;
+            }
+            return;
+        }
+        if (pinScreenReceiver != null) return;
+        pinScreenReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                pinPassed = "";
+                // The TV woke with a locked app in front, which sends no window change.
+                if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) checkPinLock(lastActivityPackage);
+            }
+        };
+        IntentFilter screen = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        screen.addAction(Intent.ACTION_SCREEN_ON);
+        registerReceiver(pinScreenReceiver, screen);
+    }
+
+    static boolean validPin(String pin) {
+        return pin.matches("[0-9]{4,8}");
+    }
+
+    /** The right PIN on PinLockActivity: let this app through until something else comes to the front. */
+    static void unlocked(String pkg) {
+        HomeKeyService service = running;
+        if (service != null) service.pinPassed = pkg;
+    }
+
+    /** An activity of this package came to the front: forget a PIN given for another app, ask for a locked one. */
+    private void checkPinLock(String pkg) {
+        if (pinLocked.isEmpty() || pkg.isEmpty()) return;
+        if (!pkg.equals(pinPassed)) pinPassed = "";
+        if (!pinLocked.contains(pkg) || pkg.equals(pinPassed)) return;
+        try {
+            startActivity(new Intent(this, PinLockActivity.class).putExtra(PinLockActivity.EXTRA_PACKAGE, pkg)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            // nothing to fall back on: the app stays open
+        }
+    }
+
+    /** The package of an activity window, or null for a dialog, panel, toast or overlay (the app under it stays in front). */
+    private String activityPackage(AccessibilityEvent event) {
+        if (event.getPackageName() == null || event.getClassName() == null) return null;
+        try {
+            ComponentName window = new ComponentName(event.getPackageName().toString(), event.getClassName().toString());
+            getPackageManager().getActivityInfo(window, 0);
+            return window.getPackageName();
+        } catch (PackageManager.NameNotFoundException notAnActivity) {
+            return null;
+        }
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
-        // app_keys "front:" entries: only activities count, so a toast or the volume bar doesn't change the app in front.
-        if ((!frontAppKeys.isEmpty() || !frontAppScancodes.isEmpty())
-                && event.getPackageName() != null && event.getClassName() != null) {
-            try {
-                ComponentName window = new ComponentName(event.getPackageName().toString(), event.getClassName().toString());
-                getPackageManager().getActivityInfo(window, 0);
-                frontPackage = window.getPackageName();
-            } catch (PackageManager.NameNotFoundException notAnActivity) {
-                // a dialog, panel or overlay: the app under it is still in front
+        boolean watchFront = !frontAppKeys.isEmpty() || !frontAppScancodes.isEmpty();
+        // Only activities count, so a toast or the volume bar doesn't change the app in front.
+        String activity = watchFront || !pinLocked.isEmpty() ? activityPackage(event) : null;
+        if (activity != null) {
+            // app_keys "front:" entries
+            if (watchFront) frontPackage = activity;
+            // pin_locked_apps: the PIN screen itself is neither the locked app nor another one.
+            CharSequence cls = event.getClassName();
+            if (!pinLocked.isEmpty() && !(getPackageName().equals(activity) && cls != null
+                    && PinLockActivity.class.getName().contentEquals(cls))) {
+                lastActivityPackage = activity;
+                checkPinLock(activity);
             }
         }
         // power_on_home: the firmware opened Live TV by itself at power-on, before anyone pressed a key.
